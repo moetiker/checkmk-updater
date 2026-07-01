@@ -1,6 +1,19 @@
 # Checkmk Update Deployment Script
 
-Automated parallel deployment of Checkmk updates across multiple hosts.
+Automated parallel deployment of Checkmk patch updates across a fleet of hosts.
+
+`deploy-cmk.py` is a single-file Python tool for administrators who run several
+Checkmk sites spread over multiple servers and want to keep them on the latest
+patch level without updating each one by hand. It connects to every host over
+SSH, detects the operating system and the current version of each site, looks up
+the matching latest patch release on
+[download.checkmk.com](https://download.checkmk.com), and rolls the update out to
+all hosts in parallel — each site staying within its own major version and
+edition. The central (distributed monitoring) site is always updated last, and a
+`--dry-run` mode lets you preview every action before anything is touched.
+
+It has no external dependencies beyond a standard Python 3 install and the `ssh`,
+`scp`, `omd`, and `dpkg`/`rpm` commands available on the target hosts.
 
 ![Deployment flow](deployment-flow.svg)
 
