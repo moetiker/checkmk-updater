@@ -95,8 +95,9 @@ def get_all_versions():
                 continue
             major = m.group(1)
             for edition_key, edition_data in entry.get("editions", {}).items():
+                edition = EDITION_MAP.get(edition_key, edition_key)
                 pkgs = {os_name: files[0] for os_name, files in edition_data.items()}
-                versions[(major, edition_key)] = (version, pkgs)
+                versions[(major, edition)] = (version, pkgs)
     if not versions:
         sys.exit("No versions found")
     return versions
