@@ -1,0 +1,23 @@
+{
+  "moving_major_tag": false,
+  "version_files": [
+    {
+      "path": "pyproject.toml",
+      "pattern": "^version\\s*=\\s*\"[^\"]*\"",
+      "replacement": "version = \"$VERSION\"",
+      "verify": "^version\\s*=\\s*\"$VERSION\""
+    },
+    {
+      "path": "deploy-cmk.py",
+      "pattern": "^__version__ = \"[^\"]*\"",
+      "replacement": "__version__ = \"$VERSION\"",
+      "verify": "^__version__ = \"$VERSION\""
+    }
+  ],
+  "exceptions": {
+    "source-archive": "an admin tool run from a git checkout: hosts.json, .pass, downloaded packages and logs live next to the script, so there is nothing to install",
+    "linux-packages": "an admin tool run from a git checkout: hosts.json, .pass, downloaded packages and logs live next to the script, so there is nothing to install",
+    "homebrew": "an admin tool run from a git checkout that updates Linux Checkmk servers; hosts.json, .pass and logs live next to the script",
+    "demo": "a recording needs real Checkmk hosts and would show customer host and site names"
+  }
+}

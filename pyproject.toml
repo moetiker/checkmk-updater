@@ -1,0 +1,11 @@
+[project]
+name = "checkmk-updater"
+version = "0.2.0"
+description = "Parallel SSH deployment of Checkmk patch updates across a fleet of hosts and sites"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.8"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
