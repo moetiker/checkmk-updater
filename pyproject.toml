@@ -1,6 +1,6 @@
 [project]
 name = "checkmk-updater"
-version = "0.2.0"
+version = "0.3.0"
 description = "Parallel SSH deployment of Checkmk patch updates across a fleet of hosts and sites"
 readme = "README.md"
 license = "MIT"

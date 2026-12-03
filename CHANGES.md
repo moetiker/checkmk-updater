@@ -13,6 +13,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### New
 
+### Changed
+
+### Fixed
+
+## 0.3.0 - 2026-12-03
+
+### New
+
 - `--help` lists the options and `--version` prints the version. An unknown argument now stops the script instead of starting a real run.
 - Every downloaded package is checked against the SHA256 published on download.checkmk.com. A package with a wrong checksum is deleted and the run stops before any host is touched.
 - The manual in `docs/manual.md`, built as the man page `deploy-cmk.8` with `make man`.
