@@ -20,7 +20,7 @@ import threading
 import time
 import urllib.request
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(SCRIPT_DIR, "logs")
