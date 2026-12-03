@@ -1,5 +1,8 @@
 # Checkmk Update Deployment Script
 
+[![CI](https://github.com/moetiker/checkmk-updater/actions/workflows/ci.yml/badge.svg)](https://github.com/moetiker/checkmk-updater/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/moetiker/checkmk-updater)](https://github.com/moetiker/checkmk-updater/releases/latest)
+
 Automated parallel deployment of Checkmk patch updates across a fleet of hosts.
 
 `deploy-cmk.py` is a single-file Python tool for administrators who run several
@@ -73,7 +76,7 @@ password
 
 ## Usage
 
-Preview what would be updated:
+Preview what would be updated (`-n` is the short form):
 
 ```
 ./deploy-cmk.py --dry-run
@@ -84,6 +87,10 @@ Run the deployment:
 ```
 ./deploy-cmk.py
 ```
+
+`--help` lists the options, `--version` prints the version. The full reference,
+including exit codes and files, is the manual in [docs/manual.md](docs/manual.md);
+`make man` builds it as a man page.
 
 ## How it works
 
