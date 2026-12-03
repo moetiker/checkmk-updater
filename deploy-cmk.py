@@ -8,6 +8,7 @@ central site host is always updated last. See README.md for setup and usage.
 """
 import concurrent.futures
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -23,6 +24,8 @@ LOG_DIR = os.path.join(SCRIPT_DIR, "logs")
 CONFIG_FILE = os.path.join(SCRIPT_DIR, "hosts.json")
 STABLE_URL = "https://download.checkmk.com/stable_downloads.json"
 PKG_EXTENSIONS = (".deb", ".rpm")
+# Never prompt for a password and never wait forever for a dead host
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
 # Supported distro keys (must match keys in Checkmk download JSON)
 SUPPORTED_DISTROS = frozenset({
@@ -80,9 +83,21 @@ def parse_version(ver):
     return major, edition
 
 
+def version_key(ver):
+    """Turn a CMK version into a sortable tuple, or None if it cannot be parsed.
+    Beta < release < patch: '2.5.0b1' < '2.5.0' < '2.5.0p1'.
+    The edition suffix ('.cee', '.ultimatemt', ...) is ignored.
+    """
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)(?:([bp])(\d+))?(?:\.\w+)?$", ver)
+    if not m:
+        return None
+    rank = {"b": 0, None: 1, "p": 2}[m.group(4)]
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), rank, int(m.group(5) or 0))
+
+
 def get_all_versions():
     """Fetch all available versions (stable + oldstable + beta) from Checkmk.
-    Returns dict: (major, edition_key) -> (full_version, {os_name: pkg_filename})
+    Returns dict: (major, edition_key) -> (full_version, {os_name: (pkg_filename, sha256)})
     """
     with urllib.request.urlopen(STABLE_URL) as resp:
         data = json.loads(resp.read())
@@ -96,7 +111,8 @@ def get_all_versions():
             major = m.group(1)
             for edition_key, edition_data in entry.get("editions", {}).items():
                 edition = EDITION_MAP.get(edition_key, edition_key)
-                pkgs = {os_name: files[0] for os_name, files in edition_data.items()}
+                pkgs = {os_name: (files[0], files[1] if len(files) > 1 else None)
+                        for os_name, files in edition_data.items()}
                 versions[(major, edition)] = (version, pkgs)
     if not versions:
         sys.exit("No versions found")
@@ -106,7 +122,7 @@ def get_all_versions():
 def detect_distro(host):
     """Detect distro on a remote host. Returns (distro_key, pkg_type) or (None, None) on failure."""
     result = subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=10", host, "cat /etc/os-release"],
+        ["ssh", *SSH_OPTS, host, "cat /etc/os-release"],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
@@ -132,6 +148,21 @@ def detect_distro(host):
     return None, None
 
 
+def install_cmd(distro_key, pkg):
+    """Remote command that installs a package file from /tmp and resolves its dependencies."""
+    path = f"/tmp/{pkg}"
+    if distro_key.startswith("el"):
+        tool = "yum" if distro_key == "el7" else "dnf"
+        return f"sudo {tool} install -y {path}"
+    if distro_key.startswith("sles"):
+        # The package was already checked against the SHA256 from the download index.
+        # Without --no-gpg-checks, zypper stops on the unknown Checkmk signing key.
+        return f"sudo zypper --non-interactive --no-gpg-checks install {path}"
+    # Wait for a running unattended-upgrades instead of failing on the dpkg lock
+    return ("sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "
+            f"-o DPkg::Lock::Timeout=600 {path}")
+
+
 def cleanup_old_packages(keep):
     """Remove old .deb/.rpm files, keeping only the ones in the keep set."""
     for f in os.listdir(SCRIPT_DIR):
@@ -141,12 +172,35 @@ def cleanup_old_packages(keep):
             os.remove(path)
 
 
-def download_pkg(version, pkg, user, password, dry_run=False):
-    """Download a package if it doesn't exist yet."""
+def sha256_file(path):
+    """Return the hex SHA256 of a file."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_pkg(pkg_path, sha256):
+    """Check a package against the SHA256 from the download index."""
+    if not sha256:
+        print(f"  WARNING: no checksum published for {os.path.basename(pkg_path)}, not verified")
+        return True
+    return sha256_file(pkg_path) == sha256.lower()
+
+
+def download_pkg(version, pkg, sha256, user, password, dry_run=False):
+    """Download a package if it doesn't exist yet, and verify its checksum."""
     pkg_path = os.path.join(SCRIPT_DIR, pkg)
     if os.path.exists(pkg_path):
-        print(f"  {pkg} already downloaded.")
-        return True
+        if verify_pkg(pkg_path, sha256):
+            print(f"  {pkg} already downloaded, checksum OK.")
+            return True
+        if dry_run:
+            print(f"  {pkg} has a bad checksum, would download it again.")
+            return True
+        print(f"  {pkg} has a bad checksum, downloading it again.")
+        os.remove(pkg_path)
     if dry_run:
         print(f"  Would download: {pkg}")
         return True
@@ -172,7 +226,11 @@ def download_pkg(version, pkg, user, password, dry_run=False):
             pass
         print(f"  Download FAILED: {pkg}")
         return False
-    print(f"  Download complete: {pkg}")
+    if not verify_pkg(pkg_path, sha256):
+        os.remove(pkg_path)
+        print(f"  Checksum MISMATCH: {pkg} (file removed)")
+        return False
+    print(f"  Download complete, checksum OK: {pkg}")
     return True
 
 
@@ -217,7 +275,7 @@ def run(cmd, logger):
 def check_version(host, site):
     """Return the current version of a site, or None on error."""
     result = subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=10", host, f"sudo omd sites {site}"],
+        ["ssh", *SSH_OPTS, host, f"sudo omd sites {site}"],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
@@ -236,7 +294,7 @@ def probe_host(host, sites):
     return host, distro_key, pkg_type, site_versions
 
 
-def deploy(host, sites, versions_map, site_versions, pkg_type, log_dir, dry_run=False):
+def deploy(host, sites, versions_map, site_versions, distro_key, log_dir, dry_run=False):
     """Deploy updates to all sites on a host.
     versions_map: {site -> (target_omd_version, pkg_filename)}
     site_versions: {site -> current_version} from probe phase
@@ -273,14 +331,9 @@ def deploy(host, sites, versions_map, site_versions, pkg_type, log_dir, dry_run=
         # Determine unique packages to install
         pkgs_to_install = set(pkg for _, pkg in updates.values())
 
-        if pkg_type == "rpm":
-            install_tpl = "sudo rpm -Uvh /tmp/{}"
-        else:
-            install_tpl = "sudo dpkg -i /tmp/{}"
-
         # Check which versions are already installed
         result = subprocess.run(
-            ["ssh", "-o", "ConnectTimeout=10", host, "sudo omd versions"],
+            ["ssh", *SSH_OPTS, host, "sudo omd versions"],
             capture_output=True, text=True,
         )
         installed = set(result.stdout.splitlines()) if result.returncode == 0 else set()
@@ -295,12 +348,12 @@ def deploy(host, sites, versions_map, site_versions, pkg_type, log_dir, dry_run=
                 logger.log(f"Would install: {pkg}")
                 continue
             pkg_path = os.path.join(SCRIPT_DIR, pkg)
-            if not run(["scp", pkg_path, f"{host}:/tmp/{pkg}"], logger):
+            if not run(["scp", *SSH_OPTS, pkg_path, f"{host}:/tmp/{pkg}"], logger):
                 for site, (tv, _) in updates.items():
                     site_results.append((site, site_versions.get(site), None, "FAILED", 0))
                 return False, site_results
             logger.log(f"Installing {pkg} ...")
-            if not run(["ssh", host, install_tpl.format(pkg)], logger):
+            if not run(["ssh", *SSH_OPTS, host, install_cmd(distro_key, pkg)], logger):
                 for site, (tv, _) in updates.items():
                     site_results.append((site, site_versions.get(site), None, "FAILED", 0))
                 return False, site_results
@@ -319,16 +372,23 @@ def deploy(host, sites, versions_map, site_versions, pkg_type, log_dir, dry_run=
             site_start = time.monotonic()
             site_ok = True
             logger.log(f"[{site}] Stopping site ...")
-            if not run(["ssh", host, f"sudo omd stop {site}"], logger):
+            if not run(["ssh", *SSH_OPTS, host, f"sudo omd stop {site}"], logger):
                 site_ok = False
             if site_ok:
                 logger.log(f"[{site}] Updating site ...")
-                if not run(["ssh", host, f"sudo omd -f -V {target_version} update --conflict=install {site}"], logger):
+                if not run(["ssh", *SSH_OPTS, host, f"sudo omd -f -V {target_version} update --conflict=install {site}"], logger):
                     site_ok = False
             if site_ok:
                 logger.log(f"[{site}] Starting site ...")
-                if not run(["ssh", host, f"sudo omd start {site}"], logger):
+                if not run(["ssh", *SSH_OPTS, host, f"sudo omd start {site}"], logger):
                     site_ok = False
+            else:
+                # Do not leave a production site down after a failed stop/update
+                logger.log(f"[{site}] Update failed, trying to start the site again ...")
+                if run(["ssh", *SSH_OPTS, host, f"sudo omd start {site}"], logger):
+                    logger.log(f"[{site}] Site started again, check which version it runs.")
+                else:
+                    logger.log(f"[{site}] Site could NOT be started, it is DOWN.")
             duration = time.monotonic() - site_start
             if site_ok:
                 site_results.append((site, site_versions.get(site), target_version, "OK", duration))
@@ -338,11 +398,11 @@ def deploy(host, sites, versions_map, site_versions, pkg_type, log_dir, dry_run=
 
         # Cleanup uploaded packages - not critical
         for pkg in pkgs_to_install:
-            run(["ssh", host, f"rm -f /tmp/{pkg}"], logger)
+            run(["ssh", *SSH_OPTS, host, f"rm -f /tmp/{pkg}"], logger)
         # Only remove old versions if ALL site updates succeeded
         if ok:
             logger.log("Removing old versions ...")
-            run(["ssh", host, "sudo omd cleanup"], logger)
+            run(["ssh", *SSH_OPTS, host, "sudo omd cleanup"], logger)
         else:
             logger.log("Skipping omd cleanup due to failed updates.")
         logger.log("Done.")
@@ -443,6 +503,12 @@ def main():
                 print(f"  [{host}] Unsupported distro: {distro_key}")
                 errors.append(host)
                 continue
+            missing = [s for s, v in site_versions.items() if not v]
+            if missing:
+                print(f"  [{host}] Could not read version of site(s): {', '.join(missing)}"
+                      " (wrong site name in hosts.json?)")
+                errors.append(host)
+                continue
             host_info[host] = (distro_key, pkg_type, site_versions)
             versions = ", ".join(f"{s}={v or '?'}" for s, v in site_versions.items())
             print(f"  [{host}] {distro_key}, {versions}")
@@ -455,7 +521,7 @@ def main():
 
     # Build per-host version map: {site -> (target_omd_version, pkg)}
     # and collect all packages we need to download
-    all_needed_pkgs = {}  # pkg_filename -> download_version
+    all_needed_pkgs = {}  # pkg_filename -> (download_version, sha256)
     host_versions_map = {}  # host -> {site -> (omd_version, pkg)}
     for host, (os_name, pkg_type, site_versions) in host_info.items():
         vmap = {}
@@ -472,12 +538,19 @@ def main():
             if os_name not in pkgs_by_os:
                 print(f"  [{host}] No {os_name} package for {major} ({edition})")
                 sys.exit(1)
-            pkg = pkgs_by_os[os_name]
+            pkg, sha256 = pkgs_by_os[os_name]
+            current_key, target_key = version_key(current), version_key(version)
+            if current_key is None or target_key is None:
+                print(f"  [{host}] {site}: cannot compare {current} with {version}, skipping")
+                continue
+            if current_key > target_key:
+                print(f"  [{host}] {site}: {current} is newer than {version}, skipping (no downgrade)")
+                continue
             # Use edition suffix from current version (omd knows it by that name)
             current_edition_suffix = current.split(".")[-1]
             omd_version = f"{version}.{current_edition_suffix}"
             vmap[site] = (omd_version, pkg)
-            all_needed_pkgs[pkg] = version
+            all_needed_pkgs[pkg] = (version, sha256)
         host_versions_map[host] = vmap
 
     # Show planned updates
@@ -502,8 +575,8 @@ def main():
     print(f"--- Downloading packages ({len(all_needed_pkgs)}) ---\n")
     if not dry_run:
         cleanup_old_packages(set(all_needed_pkgs.keys()))
-    for pkg, version in all_needed_pkgs.items():
-        if not download_pkg(version, pkg, user, password, dry_run):
+    for pkg, (version, sha256) in all_needed_pkgs.items():
+        if not download_pkg(version, pkg, sha256, user, password, dry_run):
             sys.exit(1)
     print()
 
@@ -519,7 +592,7 @@ def main():
             host_start_times[host] = time.monotonic()
             futures[executor.submit(
                 deploy, host, host_sites[host], host_versions_map[host],
-                host_info[host][2], host_info[host][1], log_dir, dry_run,
+                host_info[host][2], host_info[host][0], log_dir, dry_run,
             )] = host
         for future in concurrent.futures.as_completed(futures):
             host = futures[future]
@@ -534,20 +607,29 @@ def main():
                 report_data[host] = (host_duration, [])
                 failed.append(host)
 
-    # The central site host is always updated last, separately
+    # The central site host is always updated last, separately, and only if
+    # every other host succeeded
     print("\n--- Updating central site host ---\n")
-    central_start = time.monotonic()
-    try:
-        ok, site_results = deploy(central_host, central_sites, host_versions_map[central_host],
-                                  host_info[central_host][2], host_info[central_host][1],
-                                  log_dir, dry_run)
-        report_data[central_host] = (time.monotonic() - central_start, site_results)
-        if not ok:
-            failed.append(central_host)
-    except Exception as exc:
-        print(f"  [{central_host}] Unexpected error: {exc}")
-        report_data[central_host] = (time.monotonic() - central_start, [])
+    if failed:
+        print(f"  [{central_host}] Skipped: update failed on {', '.join(failed)}")
+        site_versions = host_info[central_host][2]
+        report_data[central_host] = (0, [
+            (site, site_versions.get(site), None, "SKIPPED", 0) for site in central_sites
+        ])
         failed.append(central_host)
+    else:
+        central_start = time.monotonic()
+        try:
+            ok, site_results = deploy(central_host, central_sites, host_versions_map[central_host],
+                                      host_info[central_host][2], host_info[central_host][0],
+                                      log_dir, dry_run)
+            report_data[central_host] = (time.monotonic() - central_start, site_results)
+            if not ok:
+                failed.append(central_host)
+        except Exception as exc:
+            print(f"  [{central_host}] Unexpected error: {exc}")
+            report_data[central_host] = (time.monotonic() - central_start, [])
+            failed.append(central_host)
 
     # Print summary report
     print_report(report_data, all_hosts)
