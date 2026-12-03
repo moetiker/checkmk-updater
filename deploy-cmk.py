@@ -6,6 +6,7 @@ the matching packages from download.checkmk.com, and updates every site
 within its own major version. All hosts are updated in parallel; the
 central site host is always updated last. See README.md for setup and usage.
 """
+import argparse
 import concurrent.futures
 import datetime
 import hashlib
@@ -18,6 +19,8 @@ import tempfile
 import threading
 import time
 import urllib.request
+
+__version__ = "0.2.0"
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(SCRIPT_DIR, "logs")
@@ -123,7 +126,7 @@ def detect_distro(host):
     """Detect distro on a remote host. Returns (distro_key, pkg_type) or (None, None) on failure."""
     result = subprocess.run(
         ["ssh", *SSH_OPTS, host, "cat /etc/os-release"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, check=False,
     )
     if result.returncode != 0:
         return None, None
@@ -214,7 +217,7 @@ def download_pkg(version, pkg, sha256, user, password, dry_run=False):
         env = {**os.environ, "WGETRC": wgetrc}
         result = subprocess.run(
             ["wget", "--progress=bar:force", url, "-O", pkg_path],
-            env=env,
+            env=env, check=False,
         )
     finally:
         os.remove(wgetrc)
@@ -242,7 +245,8 @@ class HostLogger:
 
     def __init__(self, host, log_dir):
         self.host = host
-        self.log_file = open(os.path.join(log_dir, f"{host}.log"), "w")
+        # Stays open for the whole host run; deploy() closes it in its finally block
+        self.log_file = open(os.path.join(log_dir, f"{host}.log"), "w")  # noqa: SIM115
 
     def log(self, msg):
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
@@ -276,7 +280,7 @@ def check_version(host, site):
     """Return the current version of a site, or None on error."""
     result = subprocess.run(
         ["ssh", *SSH_OPTS, host, f"sudo omd sites {site}"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, check=False,
     )
     if result.returncode != 0:
         return None
@@ -301,7 +305,6 @@ def deploy(host, sites, versions_map, site_versions, distro_key, log_dir, dry_ru
     Returns (ok, site_results) where site_results is a list of
     (site, old_version, new_version, status, duration_seconds).
     """
-    host_start = time.monotonic()
     logger = HostLogger(host, log_dir)
     site_results = []
     try:
@@ -329,12 +332,12 @@ def deploy(host, sites, versions_map, site_versions, distro_key, log_dir, dry_ru
             return True, site_results
 
         # Determine unique packages to install
-        pkgs_to_install = set(pkg for _, pkg in updates.values())
+        pkgs_to_install = {pkg for _, pkg in updates.values()}
 
         # Check which versions are already installed
         result = subprocess.run(
             ["ssh", *SSH_OPTS, host, "sudo omd versions"],
-            capture_output=True, text=True,
+            capture_output=True, text=True, check=False,
         )
         installed = set(result.stdout.splitlines()) if result.returncode == 0 else set()
 
@@ -349,12 +352,12 @@ def deploy(host, sites, versions_map, site_versions, distro_key, log_dir, dry_ru
                 continue
             pkg_path = os.path.join(SCRIPT_DIR, pkg)
             if not run(["scp", *SSH_OPTS, pkg_path, f"{host}:/tmp/{pkg}"], logger):
-                for site, (tv, _) in updates.items():
+                for site in updates:
                     site_results.append((site, site_versions.get(site), None, "FAILED", 0))
                 return False, site_results
             logger.log(f"Installing {pkg} ...")
             if not run(["ssh", *SSH_OPTS, host, install_cmd(distro_key, pkg)], logger):
-                for site, (tv, _) in updates.items():
+                for site in updates:
                     site_results.append((site, site_versions.get(site), None, "FAILED", 0))
                 return False, site_results
 
@@ -434,7 +437,7 @@ def print_report(report_data, all_hosts):
         host_duration, site_results = report_data[host]
         print(f"  {host}  ({fmt_duration(host_duration)})")
         if not site_results:
-            print(f"    (no site data)")
+            print("    (no site data)")
         for site, old_ver, new_ver, status, site_dur in site_results:
             old_str = old_ver or "?"
             new_str = new_ver or old_str
@@ -454,8 +457,21 @@ def print_report(report_data, all_hosts):
     print("=" * 70 + "\n")
 
 
-def main():
-    dry_run = "--dry-run" in sys.argv or "-n" in sys.argv
+def parse_args(argv=None):
+    """Parse the command line."""
+    parser = argparse.ArgumentParser(
+        description="Update every Checkmk site listed in hosts.json to the latest "
+                    "patch release of its major version, in parallel; the central "
+                    "site host goes last.",
+    )
+    parser.add_argument("-n", "--dry-run", action="store_true",
+                        help="probe the hosts and show what would be done, change nothing")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    dry_run = parse_args(argv).dry_run
     if dry_run:
         print("=== DRY RUN ===\n")
 
@@ -491,7 +507,8 @@ def main():
             host = futures[future]
             try:
                 _, distro_key, pkg_type, site_versions = future.result()
-            except Exception as exc:
+            # Any crash in one probe is reported and aborts the run below
+            except Exception as exc:  # noqa: BLE001
                 print(f"  [{host}] Error: {exc}")
                 errors.append(host)
                 continue
@@ -602,7 +619,8 @@ def main():
                 report_data[host] = (host_duration, site_results)
                 if not ok:
                     failed.append(host)
-            except Exception as exc:
+            # One host crashing must not stop the report for the others
+            except Exception as exc:  # noqa: BLE001
                 print(f"  [{host}] Unexpected error: {exc}")
                 report_data[host] = (host_duration, [])
                 failed.append(host)
@@ -626,7 +644,7 @@ def main():
             report_data[central_host] = (time.monotonic() - central_start, site_results)
             if not ok:
                 failed.append(central_host)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             print(f"  [{central_host}] Unexpected error: {exc}")
             report_data[central_host] = (time.monotonic() - central_start, [])
             failed.append(central_host)
